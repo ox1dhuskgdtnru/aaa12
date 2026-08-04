@@ -1,0 +1,9 @@
+config.json
+*.session
+*.session-journal
+__pycache__/
+.env
+*.log
+sessions/
+.venv/
+venv/

@@ -1,0 +1,32 @@
+[Unit]
+Description=Telegram Emoji Sender Userbot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/aaa12
+EnvironmentFile=/root/aaa12/.env
+ExecStart=/root/aaa12/.venv/bin/python3 /root/aaa12/main.py /root/aaa12/config.json
+Restart=always
+RestartSec=10
+
+# Логи в journald (systemd сам собирает, ротирует)
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=emoji-sender
+
+# Graceful shutdown: SIGTERM → Python ловит, отключает клиентов
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+# Безопасность (опционально, можно закомментировать если мешает)
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/root/aaa12/sessions
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

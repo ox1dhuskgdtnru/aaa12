@@ -4,6 +4,12 @@ Telegram userbot emoji sender (MTProto / Telethon).
 
 Every ~60 seconds, each account finds one of the configured target chats
 it can access, then sends 🎰 / 🎲 alternately.
+
+Supports:
+  - config.json for targets/api_id/api_hash (non-sensitive)
+  - session_storage.py for encrypted StringSession files (FERNET_KEY in .env)
+  - Graceful SIGTERM/SIGINT shutdown
+  - Per-cycle timeout (30s) to prevent hangs
 """
 
 from __future__ import annotations
@@ -12,8 +18,11 @@ import argparse
 import asyncio
 import json
 import logging
+import os
+import signal
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 from telethon import TelegramClient
@@ -33,8 +42,11 @@ from telethon.errors import (
 from telethon.sessions import StringSession
 from telethon.tl.types import InputMediaDice
 
+DIR = Path(__file__).resolve().parent
+
 COOLDOWN_SECONDS = 15
 INTER_ACCOUNT_DELAY = 0.75
+CYCLE_TIMEOUT = 30  # hard timeout per cycle (seconds)
 EMOJIS = ("🎰", "🎲")
 
 CHAT_INACCESSIBLE_ERRORS = (
@@ -55,44 +67,74 @@ logging.basicConfig(
 )
 log = logging.getLogger("emoji_sender")
 
-# Глушим шум Telethon (Got difference for channel ...)
+# Глушим шум Telethon
 logging.getLogger("telethon").setLevel(logging.ERROR)
 logging.getLogger("telethon.network").setLevel(logging.ERROR)
 logging.getLogger("telethon.client").setLevel(logging.ERROR)
 
+# ── graceful shutdown ──
+SHUTDOWN_REQUESTED = False
+
+
+def _on_signal(signum: int, frame: Any) -> None:
+    global SHUTDOWN_REQUESTED
+    name = signal.Signals(signum).name
+    log.info("Получен %s — завершаемся...", name)
+    SHUTDOWN_REQUESTED = True
+
+
+signal.signal(signal.SIGTERM, _on_signal)
+signal.signal(signal.SIGINT, _on_signal)
+
+
+# ── config loading ──
 
 def load_config(path: str) -> dict[str, Any]:
     with open(path, encoding="utf-8") as f:
         cfg = json.load(f)
 
-    if "api_id" not in cfg:
-        raise ValueError("Нужен api_id (my.telegram.org)")
-    if "api_hash" not in cfg or not str(cfg["api_hash"]).strip():
-        raise ValueError("Нужен api_hash (my.telegram.org)")
-    if str(cfg.get("api_hash", "")).strip() in ("your_api_hash_here", "CHANGE_ME"):
-        raise ValueError("Подставь реальный api_hash в config.json")
-    if int(cfg["api_id"]) in (0, 12345678):
-        raise ValueError("Подставь реальный api_id в config.json")
+    app_id = cfg.get("api_id") or cfg.get("TELEGRAM_API_ID")
+    app_hash = cfg.get("api_hash") or cfg.get("TELEGRAM_API_HASH")
 
-    # target_chats: [id1, id2]  или старый ключ target_chat
+    if not app_id:
+        raise ValueError("Нужен api_id в config.json или TELEGRAM_API_ID в .env")
+    if not app_hash or str(app_hash).strip() in ("your_api_hash_here", "CHANGE_ME"):
+        raise ValueError("Нужен api_hash в config.json или TELEGRAM_API_HASH в .env")
+
+    app_id = int(app_id)
+    app_hash = str(app_hash).strip()
+
+    # target_chats
     raw_targets = cfg.get("target_chats")
     if raw_targets is None and cfg.get("target_chat") is not None:
         raw_targets = [cfg["target_chat"]]
     if not isinstance(raw_targets, list) or not raw_targets:
         raise ValueError("Нужен target_chats: [\"чат1\", \"чат2\"]")
 
+    # sessions: from config OR from session_storage
     sessions = cfg.get("accounts") or cfg.get("bots")
     if not isinstance(sessions, list) or not sessions:
-        raise ValueError("Нужен список accounts с StringSession")
-    for i, session in enumerate(sessions):
-        if not isinstance(session, str) or not session.strip():
+        # try session_storage
+        try:
+            from session_storage import SessionStorage
+            storage = SessionStorage()
+            sessions = storage.load_all()
+            if not sessions:
+                raise ValueError("Нет сессий: ни в config.json, ни в sessions/")
+            log.info("Загружено %s зашифрованных сессий из sessions/", len(sessions))
+        except ImportError:
+            raise ValueError("Нужен список accounts в config.json или session_storage.py")
+
+    for i, s in enumerate(sessions):
+        if not isinstance(s, str) or not s.strip():
             raise ValueError(f"accounts[{i}] пустой")
 
-    cfg["api_id"] = int(cfg["api_id"])
-    cfg["api_hash"] = str(cfg["api_hash"]).strip()
-    cfg["accounts"] = [s.strip() for s in sessions]
-    cfg["target_chats"] = [parse_target_chat(t) for t in raw_targets]
-    return cfg
+    return {
+        "api_id": app_id,
+        "api_hash": app_hash,
+        "target_chats": [parse_target_chat(t) for t in raw_targets],
+        "accounts": [s.strip() for s in sessions],
+    }
 
 
 def parse_target_chat(raw: Any) -> int | str:
@@ -115,12 +157,25 @@ def chat_label(chat: int | str) -> str:
 async def try_resolve_safe(client: TelegramClient, target: int | str) -> Any | None:
     """Return peer if account can see this chat, else None."""
     try:
-        return await client.get_entity(target)
+        return await asyncio.wait_for(client.get_entity(target), timeout=10)
     except Exception:
         pass
     try:
-        await client.get_dialogs()
-        return await client.get_entity(target)
+        await asyncio.wait_for(client.get_dialogs(), timeout=15)
+        return await asyncio.wait_for(client.get_entity(target), timeout=10)
+    except Exception:
+        return None
+
+
+async def try_resolve_safe(client: TelegramClient, target: int | str) -> Any | None:
+    """Return a peer if account can see this chat, else None. Has 10s timeout."""
+    try:
+        return await asyncio.wait_for(client.get_entity(target), timeout=10)
+    except Exception:
+        pass
+    try:
+        await asyncio.wait_for(client.get_dialogs(), timeout=15)
+        return await asyncio.wait_for(client.get_entity(target), timeout=10)
     except Exception:
         return None
 
@@ -131,8 +186,8 @@ async def find_chat(
 ) -> tuple[Any, int | str] | None:
     """Pick the first target chat this account can access."""
     try:
-        await client.get_dialogs()
-    except Exception:  # noqa: BLE001
+        await asyncio.wait_for(client.get_dialogs(), timeout=15)
+    except Exception:
         pass
 
     for target in targets:
@@ -144,12 +199,8 @@ async def find_chat(
 
 class AccountState:
     __slots__ = (
-        "client",
-        "label",
-        "next_emoji_index",
-        "cooldown_until",
-        "peer",
-        "chat",
+        "client", "label", "next_emoji_index",
+        "cooldown_until", "peer", "chat",
     )
 
     def __init__(self, session: str, api_id: int, api_hash: str, index: int) -> None:
@@ -223,7 +274,6 @@ async def process_account(
 
     emoji = acc.emoji
     try:
-        # InputMediaDice = анимация (слоты/кубик), не статичный текст
         await acc.client.send_file(acc.peer, InputMediaDice(emoji))
     except CHAT_INACCESSIBLE_ERRORS:
         acc.cooldown()
@@ -242,7 +292,7 @@ async def process_account(
         acc.cooldown(wait)
         log.info("%s | FloodWait %sс", acc.label, wait)
         return
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.info("%s | ошибка: %s", acc.label, exc)
         return
 
@@ -279,7 +329,7 @@ async def async_main(config_path: str) -> int:
 
     try:
         await connect_accounts(accounts, targets)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.info("Старт не удался: %s", exc)
         for acc in accounts:
             await acc.client.disconnect()
@@ -292,18 +342,32 @@ async def async_main(config_path: str) -> int:
     )
 
     try:
-        while True:
+        while not SHUTDOWN_REQUESTED:
             sleep_for = seconds_until_next_minute()
             if sleep_for < 0.05:
                 sleep_for += 60.0
             await asyncio.sleep(sleep_for)
+
+            if SHUTDOWN_REQUESTED:
+                break
+
             try:
-                await run_cycle(accounts, targets)
-            except Exception as exc:  # noqa: BLE001
+                await asyncio.wait_for(
+                    run_cycle(accounts, targets),
+                    timeout=CYCLE_TIMEOUT,
+                )
+            except asyncio.TimeoutError:
+                log.info("⚠️ Таймаут цикла (%sс) — пропускаем", CYCLE_TIMEOUT)
+            except Exception as exc:
                 log.info("Сбой цикла: %s", exc)
     finally:
+        log.info("Отключаемся...")
         for acc in accounts:
-            await acc.client.disconnect()
+            try:
+                await acc.client.disconnect()
+            except Exception:
+                pass
+        log.info("Пока!")
 
 
 def main() -> int:
